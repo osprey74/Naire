@@ -175,6 +175,7 @@ The architectural principle: **all rename logic lives in Rust**. The frontend ne
 
 Naire follows [Semantic Versioning](https://semver.org/).
 
+- **v1.1.1** (2026-12-22) — Performance: virtual scrolling in the preview list, faster macros (batched apply-all), folder tree no longer blocks the window.
 - **v1.1.0** (2026-05-24) — Folder tree quality-of-life: inline rename, content stats, resizable pane, trash on right-click, unified reload.
 - **v1.0.0** (2026-05-17) — General Availability. Adds folder grouping (Phase 14), formalizes Naire as a stable product.
 - **v0.2.0** (2026-05-13) — UX polish: window state persistence, locale-aware date variables, case-control variables, drag-and-drop macro steps, network-mounted volumes on macOS.

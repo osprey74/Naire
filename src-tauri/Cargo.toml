@@ -1,6 +1,6 @@
 [package]
 name = "naire"
-version = "1.1.0"
+version = "1.1.1"
 description = "一括リネームツール"
 authors = ["osprey74"]
 edition = "2021"
