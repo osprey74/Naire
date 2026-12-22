@@ -313,6 +313,16 @@ pub async fn apply_macro_step(
     selected_indexes: Vec<usize>,
 ) -> Result<Vec<String>, String>
 
+/// 残りステップをまとめて適用（[すべて適用]）。結果は apply_macro_step を
+/// ステップ数だけ順に呼んだ場合と一致する。ステップごとの IPC 往復を避けるための一括版
+#[tauri::command]
+pub async fn apply_macro_steps(
+    items:            Vec<StepItemDto>,
+    steps:            Vec<RenameStepDto>,
+    seq:              SequenceConfigDto,
+    selected_indexes: Vec<usize>,
+) -> Result<Vec<String>, String>
+
 /// 確定したプレビュー結果をディスクに反映（マクロでも非マクロでも使う）
 #[tauri::command]
 pub async fn apply_rename_to_filesystem(
@@ -565,7 +575,7 @@ pub fn apply_skip_ext<F: Fn(&str) -> String>(filename: &str, f: F) -> String {
 
 | 変数 | 意味 | Rust 実装 |
 |------|------|-----------|
-| `\orig` | **マクロ開始時点の元ファイル名** | `MacroContext::original_name` |
+| `\orig` | **マクロ開始時点の元ファイル名** | `FileContext::original_full` |
 
 > `\orig` はマクロのステップ内でのみ有効。非マクロモード（高度なリネーム単体）では展開されない。
 
@@ -982,37 +992,38 @@ Naire は Rust の `regex` クレートを採用する。FR は Boost.Regex を�
 **`\orig` 変数**：ステップ処理は毎ステップで `current_name` を上書きするため、`StepItem` に `original_name`（マクロ開始時点 = step 0 の名前）を保持する。置換文字列の `\orig` はこの値に展開される。
 
 ```rust
-// src-tauri/src/rename/macro_runner.rs
+// src-tauri/src/rename/variables.rs
 
-/// バッチ実行開始時にファイル毎に1回だけ構築する読み取り専用情報。
+/// 1 ファイルに対するリネームで参照されるコンテキスト。
 /// 日時系変数（\Y \m \d 等）はすべてこの mtime ベースで展開される。
 pub struct FileContext {
-    pub path:     PathBuf,            // フルパス（\f \F の解決に使用）
-    pub size:     u64,                // \; \: のため Metadata::len()
-    pub mtime:    DateTime<Local>,    // \Y \y \m \d \H \I \M \S \p \a \A \b \B
-    pub seq:      u64,                // 連番カウンタ（? ?? ??? ????）
+    pub original_full:      String,           // \orig（マクロ開始時点 = step 0 の名前）
+    pub folder_name:        String,           // \f
+    pub parent_folder_name: String,           // \F
+    pub size:               u64,              // \; \:
+    pub mtime:              DateTime<Local>,  // \Y \y \m \d \H \I \M \S \p \a \A \b \B
+    pub seq_value:          u64,              // 連番 ? ?? ??? ????（advanced の global counter）
+    pub seq_numbering:      Numbering,
+    pub applied_index:      u64,              // 定型 add_seq_str / add_folder_seq 用の通し番号
 }
 
-pub struct StepContext<'a> {
-    pub file_ctx:      &'a FileContext,  // パス・サイズ・mtime・連番
-    pub original_name: String,           // マクロ開始時点のファイル名（\orig で参照）
-}
+// src-tauri/src/rename/macro_runner.rs
 
-/// 1 ステップを 1 ファイルに適用する。マクロ用の apply_macro_step コマンドおよび
-/// 定型・高度なリネームの一括適用 (run_steps_batch) の共通エントリポイント。
-pub fn apply_step(current: &str, step: &RenameStepDto, ctx: &StepContext) -> String {
-    // 各ステップ種別ごとの処理を dispatch
-    // 置換文字列の \orig 展開は variables::expand を経由
-}
-
-// variables.rs で \orig を展開
-fn expand_variables(template: &str, current: &str, ctx: &StepContext) -> String {
-    template
-        .replace(r"\orig", &ctx.original_name)
-        // ... 既存の \0 \t \e \f 等の展開
-        // 日時系（\Y \m \d 等）は ctx.file_ctx.mtime を chrono で書式化
-}
+/// steps を順に items へ適用し、最終的な名前を items と同じ順で返す。
+/// apply_macro_step（1 ステップ）と apply_macro_steps（[すべて適用]）の共通実装。
+/// - 選択行のみに適用（selected_indexes が空または全件なら全行）
+/// - 連番カウンタはステップごとに seq.start から数え直す（1 ステップずつ適用した場合と同じ）
+/// - FileContext はファイルごとに 1 回だけ作り、original_full に StepItem.original_name を入れる
+/// - size / mtime は StepItem の値を使い、ファイルシステムを読み直さない
+pub fn run_macro(
+    items: &[StepItem],
+    steps: &[RenameStepDto],
+    seq: &SequenceConfigDto,
+    selected_indexes: &[usize],
+) -> Result<Vec<String>, String>
 ```
+
+`\0 \t \e` は直前ステップ適用後の名前（`current`）から、`\orig` だけは `FileContext::original_full` から展開する（`variables.rs::expand_template`）。ステップの dispatch は `commands.rs` の `compile_steps` → `CompiledStep::apply` が担い、非マクロの `build_preview` と共通。
 
 ### マクロタブ UI（実行画面）
 
@@ -1034,7 +1045,7 @@ fn expand_variables(template: &str, current: &str, ctx: &StepContext) -> String 
 - `[↑インポート]`: JSON ファイルから取り込み
 - `[ステップ処理▶]`: 現在のステップ index を 1 進めて Rust に `apply_macro_step` を invoke。プレビュー更新
 - `[◀戻す]`: 何ステップ進んでいてもマクロ開始前（step 0）に巻き戻す。`current_name` を `original_name` で上書きしプレビュー更新。`[リネーム実行]` でディスク反映前ならいつでも巻き戻せる
-- `[すべて適用]`: 残りステップを連続で apply（プレビューだけ更新、ディスクは未変更）
+- `[すべて適用]`: 残りステップを `apply_macro_steps` で 1 回の invoke にまとめて適用（プレビューだけ更新、ディスクは未変更）。失敗したステップがあれば何も適用しない
 
 ### MacroEditor モーダル UI
 
@@ -1492,17 +1503,21 @@ Flexible Renamer 後継の一括リネームツール（Tauri v2 + React + TypeS
 - 検索/置換 入力欄のサポートボタンは src/components/SupportButton/ に集約。項目定義は support-items.ts、挿入ロジックは insert-at-cursor.ts に分離
 - サポートメニュー項目はモード × フィールドの 6 コンテキストごとに定義（wildcard.search / .replace, regex.search / .replace, char.search / .replace）
 - マクロ専用変数 `\orig` のサポート項目はマクロ編集時の advanced ステップでのみ表示する
-- マクロ実行はステップ処理方式（1 クリック = 1 ステップ）。`apply_macro_step` を都度 invoke してプレビュー更新
+- マクロ実行はステップ処理方式（1 クリック = 1 ステップ）。`apply_macro_step` を都度 invoke してプレビュー更新。`[すべて適用]` は `apply_macro_steps` で一括
 - マクロの `[戻す]` は何ステップ進んでいてもマクロ開始前（step 0）に巻き戻す。途中ステップへの戻りは持たない
 - マクロ進行中（step_index > 0）はマクロ選択ドロップダウンをロックする。差し替えたい場合はユーザに `[戻す]` を促す
 - ファイルシステムへの実際のリネームは `apply_rename_to_filesystem` でのみ行う。プレビューはメモリ上の状態
 - 部分選択時は対象を選択行に絞る。連番は選択行のみで進める。非選択行はプレビューに残す
 - 濁音・半濁音除去は NFD → U+3099/U+309A 除去 → NFC（unicode-normalization クレート）
-- `\orig` 変数はマクロ専用。`MacroContext::original_name` に保持し `variables.rs` で展開する
+- `\orig` 変数はマクロ専用。`FileContext::original_full` に保持し `variables.rs` で展開する
 - 日時系変数（`\Y \y \m \d \H \I \M \S \p \a \A \b \B`）は **ファイル mtime ベース**（`std::fs::Metadata::modified()` を `chrono::DateTime<Local>` に変換）。現在日時ではない
 - ロケール依存変数（`\a \A \b \B \p`）は `chrono::format::Locale` で OS ロケールから決定
 - UNDO スタック上限は 20 件（処理単位）。永続化しない。
-- マクロの fold 実行は macro_runner.rs の run_macro に集約する
+- マクロの fold 実行は macro_runner.rs の run_macro に集約する（`apply_macro_step` / `apply_macro_steps` の両方が通る）
+- プレビュー表（`PreviewPanel`）は仮想スクロール。表示範囲の行だけを描画し、上下は高さだけのスペーサー行で埋める。行の高さは CSS で 24px に固定し、描画後に実寸で補正する。行は `React.memo` の `Row` で描画する
+- ファイルの size / mtime は列挙時（`enumerate_entries`）に WalkDir の `DirEntry::metadata()` から 1 回だけ取得する。プレビュー・マクロのステップ適用で `std::fs::metadata` を呼び直さない（マクロは `StepItem` の値を使う）
+- ファイルシステムを読む Tauri コマンドは async にする。同期コマンドはメインスレッドで動き、その間 UI が固まる（`list_folder_tree` は `spawn_blocking` で実行）
+- `usePreview` は条件変更から 150ms 待ってから `preview_rename` を呼ぶ。ステップが無いとき（マクロ・集約モードを含む）は `selectedIndexes` に空配列を渡し、行クリックで再取得しない
 - マクロ IO（インポート／エクスポート）は macro_io.rs に集約する
 - インポート時は id を必ず再生成する（重複防止）
 - エクスポートは単一マクロ＝オブジェクト、複数＝配列で書き分ける

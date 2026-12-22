@@ -50,6 +50,8 @@ const DEFAULT_COLUMN_WIDTHS: PreviewColumnWidths = {
 const DEFAULT_LEFT_WIDTH = 220;
 const MIN_LEFT_WIDTH = 140;
 const MAX_LEFT_WIDTH = 800;
+// selectedIndexes を使わないときに usePreview へ渡す空配列（参照を固定する）
+const EMPTY_INDEXES: number[] = [];
 
 const DEFAULT_GROUP_STATE: GroupState = {
   groupName: "",
@@ -165,7 +167,9 @@ export default function App() {
     depth,
     filter,
     seq,
-    selectedIndexes,
+    // ステップが無いとき（マクロ・集約モードを含む）は選択がプレビュー結果に影響しない。
+    // 行クリックのたびに全件を取り直さないよう、空配列に固定する。
+    selectedIndexes: steps.length > 0 ? selectedIndexes : EMPTY_INDEXES,
   });
 
   // preview.items が変わったら lastItems に取り込む。次回の selectedIndexes
@@ -635,17 +639,29 @@ export default function App() {
     if (!currentMacro) return;
     setExecuting(true);
     try {
-      let cur = macroItems ?? (await initMacroItems());
+      const cur = macroItems ?? (await initMacroItems());
       if (!cur) return;
-      let idx = macroStepIndex;
-      while (idx < currentMacro.steps.length) {
-        const next = await applyOneStep(cur, currentMacro.steps[idx]);
-        if (!next) return;
-        cur = next;
-        idx += 1;
+      const remaining = currentMacro.steps.slice(macroStepIndex);
+      if (remaining.length === 0) return;
+      // 残りのステップを 1 回の invoke でまとめて適用する（ステップごとに全件を往復させない）
+      const selIdx: number[] = [];
+      cur.forEach((item, i) => {
+        if (selectedPaths.has(item.path)) selIdx.push(i);
+      });
+      let newNames: string[];
+      try {
+        newNames = await invoke<string[]>("apply_macro_steps", {
+          items: cur,
+          steps: remaining,
+          seq,
+          selectedIndexes: selIdx,
+        });
+      } catch (e) {
+        setNotice({ kind: "error", message: String(e) });
+        return;
       }
-      setMacroItems(cur);
-      setMacroStepIndex(idx);
+      setMacroItems(cur.map((item, i) => ({ ...item, current_name: newNames[i] })));
+      setMacroStepIndex(currentMacro.steps.length);
     } finally {
       setExecuting(false);
     }

@@ -9,6 +9,7 @@ use crate::filter::DisplayFilter;
 use crate::rename::advanced::{apply_regex, wildcard_to_regex};
 use crate::rename::builtin::{apply_builtin, BuiltinOp};
 use crate::rename::char_convert;
+use crate::rename::macro_runner::run_macro;
 use crate::rename::group::{
     build_plan, find_renamed_collision, longest_common_prefix, GroupRenameSpec,
 };
@@ -30,6 +31,12 @@ pub struct PreviewItem {
     pub folder: String,
     pub path: String,
     pub is_changed: bool,
+    /// 列挙時に WalkDir から取得したサイズ。フロントへは送らない。
+    #[serde(skip)]
+    pub size: u64,
+    /// 列挙時に WalkDir から取得した更新日時。フロントへは送らない。
+    #[serde(skip)]
+    pub mtime: Option<chrono::DateTime<chrono::Local>>,
 }
 
 /// UNDO スタック上の 1 操作を表す。Phase 14 から enum 化。
@@ -104,14 +111,14 @@ pub struct Macro {
 }
 
 /// コンパイル済みのリネームステップ。
-enum CompiledStep {
+pub(crate) enum CompiledStep {
     Regex { re: Regex, replace: String },
     Builtin { op: BuiltinOp },
     CharConvert { mapping: Vec<(String, String)> },
 }
 
 impl CompiledStep {
-    fn apply(&self, current: &str, ctx: &FileContext) -> String {
+    pub(crate) fn apply(&self, current: &str, ctx: &FileContext) -> String {
         match self {
             CompiledStep::Regex { re, replace } => apply_regex(re, replace, current, ctx),
             CompiledStep::Builtin { op } => apply_builtin(op, current, ctx),
@@ -120,7 +127,7 @@ impl CompiledStep {
     }
 }
 
-fn compile_steps(steps: &[RenameStepDto]) -> Result<Vec<CompiledStep>, String> {
+pub(crate) fn compile_steps(steps: &[RenameStepDto]) -> Result<Vec<CompiledStep>, String> {
     let mut out = Vec::new();
     for s in steps {
         match s.kind.as_str() {
@@ -218,12 +225,29 @@ fn enumerate_entries(
             .map(|p| p.to_string_lossy().replace('\\', "/"))
             .unwrap_or_default();
 
+        // WalkDir の DirEntry::metadata は Windows では列挙時の情報を再利用するため
+        // 追加のシステムコールが発生しない。ファイルごとに std::fs::metadata を
+        // 呼び直すとそれだけで数千件あたり数十 ms かかる。
+        let (size, mtime) = entry
+            .metadata()
+            .map(|meta| {
+                (
+                    meta.len(),
+                    meta.modified()
+                        .ok()
+                        .map(chrono::DateTime::<chrono::Local>::from),
+                )
+            })
+            .unwrap_or((0, None));
+
         items.push(PreviewItem {
             original: name.clone(),
             renamed: name,
             folder: folder_rel,
             path: entry.path().to_string_lossy().into_owned(),
             is_changed: false,
+            size,
+            mtime,
         });
     }
 
@@ -297,12 +321,10 @@ fn build_preview(
         ctx.seq_numbering = numbering;
         ctx.applied_index = applied_index;
 
-        // ファイル metadata から size / mtime を取得（取れなければデフォルト値）
-        if let Ok(meta) = std::fs::metadata(&path) {
-            ctx.size = meta.len();
-            if let Ok(modified) = meta.modified() {
-                ctx.mtime = chrono::DateTime::<chrono::Local>::from(modified);
-            }
+        // size / mtime は列挙時に取得済みの値を使う（取れていなければデフォルト値）
+        ctx.size = item.size;
+        if let Some(mtime) = item.mtime {
+            ctx.mtime = mtime;
         }
 
         let mut current = item.original.clone();
@@ -457,38 +479,20 @@ pub async fn init_macro_items(
     let entries = enumerate_entries(&folder, &target, recursive, depth, &filter)?;
     let items: Vec<StepItem> = entries
         .into_iter()
-        .map(|e| {
-            let path = PathBuf::from(&e.path);
-            let (size, mtime) = std::fs::metadata(&path)
-                .map(|meta| {
-                    let size = meta.len();
-                    let mtime = meta
-                        .modified()
-                        .map(|t| chrono::DateTime::<chrono::Local>::from(t).to_rfc3339())
-                        .unwrap_or_default();
-                    (size, mtime)
-                })
-                .unwrap_or((0, String::new()));
-            StepItem {
-                path: e.path,
-                original_name: e.original.clone(),
-                current_name: e.original,
-                folder: e.folder,
-                size,
-                mtime,
-            }
+        .map(|e| StepItem {
+            path: e.path,
+            original_name: e.original.clone(),
+            current_name: e.original,
+            folder: e.folder,
+            size: e.size,
+            mtime: e.mtime.map(|t| t.to_rfc3339()).unwrap_or_default(),
         })
         .collect();
     Ok(items)
 }
 
 /// 1 ステップを items 全体に適用して、各 item の新しい `current_name` を返す。
-/// 選択行のみに適用し、非選択行は元の `current_name` を維持する。
-/// 連番カウンタとフォルダリセットの挙動は `build_preview` と同じ。
-///
-/// **マクロコンテキスト**: `FileContext.original_full` は `item.original_name` で
-/// 上書きし、`\orig` 変数を step 0 名にバインドする。`\0 \t \e` は `current` 引数
-/// （= 直前ステップ適用後の名前）から導出される。
+/// 実装は `rename/macro_runner.rs::run_macro`（ステップ 1 つ分の fold）。
 #[tauri::command]
 pub async fn apply_macro_step(
     items: Vec<StepItem>,
@@ -496,68 +500,20 @@ pub async fn apply_macro_step(
     seq: SequenceConfigDto,
     selected_indexes: Vec<usize>,
 ) -> Result<Vec<String>, String> {
-    let compiled = compile_steps(std::slice::from_ref(&step))?;
-    if compiled.is_empty() {
-        return Ok(items.into_iter().map(|i| i.current_name).collect());
-    }
+    run_macro(&items, std::slice::from_ref(&step), &seq, &selected_indexes)
+}
 
-    let apply_to_all = selected_indexes.is_empty() || selected_indexes.len() == items.len();
-    let selected: HashSet<usize> = if apply_to_all {
-        HashSet::new()
-    } else {
-        selected_indexes.iter().copied().collect()
-    };
-
-    let numbering = Numbering::parse(&seq.numbering);
-    let step_size = seq.step.max(1);
-    let mut counter = seq.start;
-    let mut applied_index: u64 = 0;
-    let mut last_folder: Option<String> = None;
-
-    let mut new_names = Vec::with_capacity(items.len());
-    for (idx, item) in items.iter().enumerate() {
-        if !apply_to_all && !selected.contains(&idx) {
-            new_names.push(item.current_name.clone());
-            continue;
-        }
-
-        if seq.reset_per_folder {
-            match &last_folder {
-                Some(prev) if prev == &item.folder => {}
-                _ => {
-                    counter = seq.start;
-                    applied_index = 0;
-                }
-            }
-        }
-
-        let path = PathBuf::from(&item.path);
-        let mut ctx = FileContext::from_path(&path);
-        // マクロセマンティクス: \orig は step 0 名を指す
-        ctx.original_full = item.original_name.clone();
-        ctx.seq_value = counter;
-        ctx.seq_numbering = numbering;
-        ctx.applied_index = applied_index;
-
-        if let Ok(meta) = std::fs::metadata(&path) {
-            ctx.size = meta.len();
-            if let Ok(modified) = meta.modified() {
-                ctx.mtime = chrono::DateTime::<chrono::Local>::from(modified);
-            }
-        }
-
-        let mut current = item.current_name.clone();
-        for s in &compiled {
-            current = s.apply(&current, &ctx);
-        }
-        new_names.push(current);
-
-        last_folder = Some(item.folder.clone());
-        counter = counter.saturating_add(step_size);
-        applied_index = applied_index.saturating_add(1);
-    }
-
-    Ok(new_names)
+/// 複数ステップをまとめて適用し、最終的な `current_name` を返す（マクロの「すべて適用」）。
+/// ステップごとに IPC を往復させないための一括版。結果は `apply_macro_step` を
+/// ステップ数だけ順に呼んだ場合と一致する。
+#[tauri::command]
+pub async fn apply_macro_steps(
+    items: Vec<StepItem>,
+    steps: Vec<RenameStepDto>,
+    seq: SequenceConfigDto,
+    selected_indexes: Vec<usize>,
+) -> Result<Vec<String>, String> {
+    run_macro(&items, &steps, &seq, &selected_indexes)
 }
 
 /// 確定済みの (path, new_name) 配列をディスクに反映する。
@@ -1185,8 +1141,18 @@ fn tree_roots() -> Vec<DirNode> {
 
 /// `path` 直下のサブフォルダを列挙する。`path` が None ならルート（Windows: ドライブ
 /// 一覧 / macOS・Linux: $HOME 1 件）を返す。Unix 系では `.` 始まりの隠しフォルダを除外。
+///
+/// 同期コマンドは Tauri のメインスレッドで実行され、その間 UI が固まる。
+/// サブフォルダの有無判定（`has_subdir`）はファイル数の多いフォルダほど時間が
+/// かかるため、async コマンドにしてブロッキングスレッドで実行する。
 #[tauri::command]
-pub fn list_folder_tree(path: Option<String>) -> Result<Vec<DirNode>, String> {
+pub async fn list_folder_tree(path: Option<String>) -> Result<Vec<DirNode>, String> {
+    tauri::async_runtime::spawn_blocking(move || list_folder_tree_impl(path))
+        .await
+        .map_err(|e| e.to_string())?
+}
+
+fn list_folder_tree_impl(path: Option<String>) -> Result<Vec<DirNode>, String> {
     let Some(path) = path else {
         return Ok(tree_roots());
     };

@@ -16,6 +16,7 @@ pub fn run() {
             commands::execute_rename,
             commands::init_macro_items,
             commands::apply_macro_step,
+            commands::apply_macro_steps,
             commands::apply_rename_to_filesystem,
             commands::undo_rename,
             commands::compute_group_preview,
